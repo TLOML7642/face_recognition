@@ -1,6 +1,9 @@
 import os
 import json
 import datetime
+import logging
+from typing import Dict
+
 import torch
 import torch.nn as nn
 import numpy as np
@@ -9,6 +12,7 @@ from torchvision import transforms
 from torchvision.datasets import ImageFolder
 import timm
 
+from tqdm import tqdm
 from sklearn.metrics import (
     accuracy_score,
     precision_recall_fscore_support,
@@ -17,20 +21,25 @@ from sklearn.metrics import (
 )
 
 ############################################################
-# 一、配置区
+# 一、配置区（你只需要改这里）
 ############################################################
 
-# ================= 模型 =================
-MODEL_PATH = "models/best_model.pth"
+# ===== 模型 =====
+MODEL_PATH = "../models/train2/best_r1_ep5_step2680_f10.6595.pth"
 
-# ================= 数据 =================
+# ===== 数据 =====
 TEST_ROOT = "../data/Test"
 BATCH_SIZE = 32
+NUM_WORKERS = 2
 
-# ================= 设备 =================
+# ===== 结果 & 日志路径 =====
+RESULT_ROOT = "../results/test"
+LOG_ROOT = "../logs/test"
+
+# ===== 设备 =====
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# ================= 类别映射 =================
+# ===== 类别映射（必须和训练一致）=====
 IDX_TO_CLASS = {
     0: "Anger",
     1: "Contempt",
@@ -44,11 +53,40 @@ IDX_TO_CLASS = {
 NUM_CLASSES = len(IDX_TO_CLASS)
 
 ############################################################
-# 二、模型定义（必须与训练一致）
+# 二、日志系统
+############################################################
+
+def setup_logger() -> logging.Logger:
+    os.makedirs(LOG_ROOT, exist_ok=True)
+
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    log_path = os.path.join(LOG_ROOT, f"test_{timestamp}.log")
+
+    logger = logging.getLogger("TestLogger")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+
+    fmt = logging.Formatter(
+        "[%(asctime)s] [%(levelname)s] %(message)s"
+    )
+
+    fh = logging.FileHandler(log_path, encoding="utf-8")
+    fh.setFormatter(fmt)
+
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+
+    logger.addHandler(fh)
+    logger.addHandler(sh)
+
+    return logger
+
+############################################################
+# 三、模型定义（与训练完全一致）
 ############################################################
 
 class ExpressionModel(nn.Module):
-    def __init__(self, num_classes):
+    def __init__(self, num_classes: int):
         super().__init__()
 
         self.backbone = timm.create_model(
@@ -72,73 +110,80 @@ class ExpressionModel(nn.Module):
         return x
 
 ############################################################
-# 三、测试集预处理
-############################################################
-
-test_transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor()
-])
-
-############################################################
-# 四、模型加载
-############################################################
-
-def load_model():
-    model = ExpressionModel(NUM_CLASSES)
-    state_dict = torch.load(MODEL_PATH, map_location=DEVICE)
-    model.load_state_dict(state_dict)
-    model.to(DEVICE)
-    model.eval()
-    return model
-
-############################################################
-# 五、测试 DataLoader
+# 四、数据预处理 & DataLoader
 ############################################################
 
 def build_test_loader():
-    dataset = ImageFolder(
-        root=TEST_ROOT,
-        transform=test_transform
-    )
+    transform = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor()
+    ])
+
+    dataset = ImageFolder(TEST_ROOT, transform=transform)
 
     loader = DataLoader(
         dataset,
         batch_size=BATCH_SIZE,
         shuffle=False,
-        num_workers=2
+        num_workers=NUM_WORKERS,
+        pin_memory=True
     )
 
     return loader, dataset.classes
 
 ############################################################
-# 六、评估模块（增强版）
+# 五、模型加载
+############################################################
+
+def load_model() -> nn.Module:
+    model = ExpressionModel(NUM_CLASSES)
+    state = torch.load(MODEL_PATH, map_location=DEVICE)
+
+    # 兼容你训练时是否用 payload 包裹
+    if "model_state" in state:
+        model.load_state_dict(state["model_state"])
+    else:
+        model.load_state_dict(state)
+
+    model.to(DEVICE)
+    model.eval()
+    return model
+
+############################################################
+# 六、评估模块（tqdm + 全指标）
 ############################################################
 
 @torch.no_grad()
-def evaluate_and_save(model, dataloader, class_names):
-    """
-    对最优模型进行全方位评估，并保存结果
-    """
-    model.eval()
+def evaluate(
+    model: nn.Module,
+    dataloader: DataLoader,
+    class_names: list,
+    logger: logging.Logger
+) -> Dict:
+    logger.info("Start evaluating on full test set")
 
-    all_preds = []
-    all_labels = []
+    all_preds, all_labels = [], []
 
-    for images, labels in dataloader:
-        images = images.to(DEVICE)
-        labels = labels.to(DEVICE)
+    progress = tqdm(
+        dataloader,
+        desc="Evaluating",
+        ncols=120,
+        unit="batch"
+    )
+
+    for images, labels in progress:
+        images = images.to(DEVICE, non_blocking=True)
+        labels = labels.to(DEVICE, non_blocking=True)
 
         logits = model(images)
         preds = torch.argmax(logits, dim=1)
 
-        all_preds.extend(preds.cpu().numpy())
-        all_labels.extend(labels.cpu().numpy())
+        all_preds.append(preds.cpu().numpy())
+        all_labels.append(labels.cpu().numpy())
 
-    all_preds = np.array(all_preds)
-    all_labels = np.array(all_labels)
+    all_preds = np.concatenate(all_preds)
+    all_labels = np.concatenate(all_labels)
 
-    # ================= 核心指标 =================
     acc = accuracy_score(all_labels, all_preds)
 
     precision, recall, f1, support = precision_recall_fscore_support(
@@ -149,24 +194,15 @@ def evaluate_and_save(model, dataloader, class_names):
     )
 
     f1_macro = precision_recall_fscore_support(
-        all_labels,
-        all_preds,
-        average="macro",
-        zero_division=0
+        all_labels, all_preds, average="macro", zero_division=0
     )[2]
 
     f1_micro = precision_recall_fscore_support(
-        all_labels,
-        all_preds,
-        average="micro",
-        zero_division=0
+        all_labels, all_preds, average="micro", zero_division=0
     )[2]
 
     f1_weighted = precision_recall_fscore_support(
-        all_labels,
-        all_preds,
-        average="weighted",
-        zero_division=0
+        all_labels, all_preds, average="weighted", zero_division=0
     )[2]
 
     conf_mat = confusion_matrix(all_labels, all_preds)
@@ -178,32 +214,12 @@ def evaluate_and_save(model, dataloader, class_names):
         digits=4
     )
 
-    # ================= 打印结果 =================
-    print("\n================ 最终测试评估结果 ================\n")
-    print(f"Overall Accuracy : {acc:.4f}")
-    print(f"F1-macro         : {f1_macro:.4f}")
-    print(f"F1-micro         : {f1_micro:.4f}")
-    print(f"F1-weighted      : {f1_weighted:.4f}\n")
+    logger.info(f"Accuracy      : {acc:.4f}")
+    logger.info(f"F1-macro      : {f1_macro:.4f}")
+    logger.info(f"F1-micro      : {f1_micro:.4f}")
+    logger.info(f"F1-weighted   : {f1_weighted:.4f}")
 
-    print("Classification Report:")
-    print(cls_report)
-
-    print("Confusion Matrix:")
-    print(conf_mat)
-
-    # ================= 保存结果 =================
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-
-    base_dir = os.path.join(
-        os.path.dirname(MODEL_PATH),
-        "results",
-        "test"
-    )
-    os.makedirs(base_dir, exist_ok=True)
-
-    # 1️⃣ JSON 总结果
-    result_json = {
-        "timestamp": timestamp,
+    return {
         "accuracy": acc,
         "f1_macro": f1_macro,
         "f1_micro": f1_micro,
@@ -216,53 +232,53 @@ def evaluate_and_save(model, dataloader, class_names):
                 "support": int(support[i])
             }
             for i in range(len(class_names))
-        }
+        },
+        "confusion_matrix": conf_mat.tolist(),
+        "classification_report": cls_report
     }
 
-    json_path = os.path.join(
-        base_dir,
-        f"test_result_{timestamp}.json"
-    )
+############################################################
+# 七、结果保存
+############################################################
+
+def save_results(results: Dict):
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    os.makedirs(RESULT_ROOT, exist_ok=True)
+
+    json_path = os.path.join(RESULT_ROOT, f"test_result_{timestamp}.json")
     with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(result_json, f, indent=4, ensure_ascii=False)
+        json.dump(results, f, indent=4, ensure_ascii=False)
 
-    # 2️⃣ Confusion Matrix CSV
-    cm_path = os.path.join(
-        base_dir,
-        f"test_confusion_matrix_{timestamp}.csv"
-    )
-    np.savetxt(cm_path, conf_mat, delimiter=",", fmt="%d")
-
-    # 3️⃣ Classification Report TXT
     report_path = os.path.join(
-        base_dir,
-        f"test_classification_report_{timestamp}.txt"
+        RESULT_ROOT, f"test_classification_report_{timestamp}.txt"
     )
     with open(report_path, "w", encoding="utf-8") as f:
-        f.write(cls_report)
-
-    print("\n评估结果已保存至:")
-    print(base_dir)
+        f.write(results["classification_report"])
 
 ############################################################
-# 七、主入口
+# 八、主入口
 ############################################################
 
 def main():
-    print(f"使用设备: {DEVICE}")
-    print(f"模型路径: {MODEL_PATH}")
-    print(f"测试集路径: {TEST_ROOT}")
+    logger = setup_logger()
+
+    logger.info(f"Device     : {DEVICE}")
+    logger.info(f"Model path : {MODEL_PATH}")
+    logger.info(f"Test data  : {TEST_ROOT}")
 
     model = load_model()
     test_loader, class_names = build_test_loader()
 
-    print(f"测试样本总数: {len(test_loader.dataset)}")
-    print(f"类别数量: {len(class_names)}")
+    logger.info(f"Test samples: {len(test_loader.dataset)}")
+    logger.info(f"Num classes : {len(class_names)}")
 
-    evaluate_and_save(model, test_loader, class_names)
+    results = evaluate(model, test_loader, class_names, logger)
+    save_results(results)
+
+    logger.info("Test finished successfully")
 
 ############################################################
-# 八、脚本入口
+# 九、脚本入口
 ############################################################
 
 if __name__ == "__main__":
